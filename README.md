@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/siphon-smpp-reversed.png">
+    <img src="assets/siphon-smpp.png" alt="SIPhon /smpp" width="640">
+  </picture>
+</p>
+
 # siphon-smpp
 
 **An SMPP 3.4 addon for [siphon](https://github.com/siphon-project/siphon-sip) — build a full SMSC in Python.**
