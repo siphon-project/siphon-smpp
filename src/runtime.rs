@@ -27,8 +27,9 @@
 //! executor. Nothing here attaches to Python: a tokio worker that did would
 //! park during every free-threaded garbage collection.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Instant;
 
 use async_trait::async_trait;
@@ -54,6 +55,14 @@ use crate::SmppConfig;
 // ── Shared state ────────────────────────────────────────────────────────
 
 pub(crate) struct State {
+    pub draining: AtomicBool,
+    pub handle: tokio::runtime::Handle,
+    /// Updated under the corresponding registry lock; sync lifecycle calls
+    /// never wait for those locks or mistake contention for an empty registry.
+    pub bound_binds: AtomicUsize,
+    pub bound_esmes: AtomicUsize,
+    /// Sessions already sent an unbind, including handshakes finishing in drain.
+    pub unbinding: StdMutex<HashSet<String>>,
     pub binds: Mutex<Vec<BindSession>>,
     /// Bound inbound ESME sessions.
     pub esmes: Mutex<Vec<EsmeSession>>,
@@ -127,6 +136,35 @@ pub(crate) async fn esme_gone(esmes: &Mutex<Vec<EsmeSession>>, esme: &Arc<ESME>)
         .await
         .iter()
         .any(|e| Arc::ptr_eq(&e.esme, esme))
+}
+
+// Serializes publication with pre-start drain changes. Never held across await.
+static DRAINING: StdMutex<bool> = StdMutex::new(false);
+
+pub(crate) struct Lifecycle;
+
+impl siphon::LifecycleParticipant for Lifecycle {
+    fn ready(&self) -> Result<(), String> {
+        STATE.get().map_or(Ok(()), |state| state.ready())
+    }
+
+    fn set_draining(&self, draining: bool) {
+        let mut pending = DRAINING.lock().unwrap_or_else(|e| e.into_inner());
+        *pending = draining;
+        if let Some(state) = STATE.get() {
+            state.set_draining(draining);
+        }
+    }
+
+    fn outstanding(&self) -> usize {
+        STATE.get().map_or(0, |state| state.outstanding())
+    }
+
+    fn force(&self) {
+        if let Some(state) = STATE.get() {
+            state.force();
+        }
+    }
 }
 
 pub(crate) static STATE: OnceLock<Arc<State>> = OnceLock::new();
@@ -219,7 +257,18 @@ impl RateLimiter {
 // ── Spawn ───────────────────────────────────────────────────────────────
 
 pub fn spawn(cfg: SmppConfig, script: ScriptHandle) {
+    let draining = DRAINING.lock().unwrap_or_else(|e| e.into_inner());
+    if STATE.get().is_some() {
+        tracing::warn!(target: "siphon_smpp",
+            "runtime::spawn called twice; ignoring second invocation");
+        return;
+    }
     let state = Arc::new(State {
+        draining: AtomicBool::new(*draining),
+        handle: script.tokio_handle().clone(),
+        bound_binds: AtomicUsize::new(0),
+        bound_esmes: AtomicUsize::new(0),
+        unbinding: StdMutex::new(HashSet::new()),
         binds: Mutex::new(Vec::new()),
         esmes: Mutex::new(Vec::new()),
         inbound_max_mps: cfg.server.max_msg_per_sec,
@@ -228,11 +277,6 @@ pub fn spawn(cfg: SmppConfig, script: ScriptHandle) {
         listen_failure: OnceLock::new(),
         handlers: Arc::new(script.clone()),
     });
-    if STATE.set(state.clone()).is_err() {
-        tracing::warn!(target: "siphon_smpp",
-            "runtime::spawn called twice; ignoring second invocation");
-        return;
-    }
     let handle = script.tokio_handle().clone();
 
     // Register the SMPP metrics and spawn the binds sampler. Guarded, and
@@ -293,6 +337,8 @@ pub fn spawn(cfg: SmppConfig, script: ScriptHandle) {
             run_bind_loop(st, bind).await;
         });
     }
+    let _ = STATE.set(state);
+    drop(draining);
 }
 
 /// Should the bind supervisor keep waiting for an attempt to resolve?
@@ -311,21 +357,37 @@ fn awaiting_bind(
     !alive && !connect_failed && waited < deadline
 }
 
+/// Run startup followed by the wait for the listener's bind verdict.
+async fn bind_attempt(
+    start: impl std::future::Future<Output = ()>,
+    was_bound: &AtomicBool,
+    connect_failed: &AtomicBool,
+    deadline: std::time::Duration,
+) -> Result<(), tokio::time::error::Elapsed> {
+    let started = Instant::now();
+    tokio::time::timeout(deadline, async {
+        start.await;
+        while awaiting_bind(
+            was_bound.load(Ordering::SeqCst),
+            connect_failed.load(Ordering::Relaxed),
+            started.elapsed(),
+            deadline,
+        ) {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    })
+    .await
+}
+
 /// Per-bind supervisor: bind, run until disconnect, reconnect after
 /// exponential backoff (capped at 60s).
 ///
-/// `SmppClient::start` does NOT block until disconnect — it kicks off
-/// the connect+bind in a `tokio::spawn(...)` and returns in microseconds
-/// (smpp34/src/client/mod.rs). So we drive the lifecycle ourselves:
-///
-///   1. start() — spawns the I/O task
-///   2. wait for `is_alive()` to flip true (the spawned task sets this
-///      after a successful bind response) or for the bind deadline to
-///      expire
-///   3. once alive, poll `is_alive()` until it flips false (peer closed,
-///      enquire_link / response timeout fired, etc.)
-///   4. log "bind down", apply backoff, loop
-async fn run_bind_loop(state: Arc<State>, cfg: BindConfig) {
+/// `SmppClient::start` awaits TCP/TLS connection establishment before it
+/// spawns the bind/session I/O task. The attempt deadline therefore covers
+/// both `start()` and the wait for the listener's bind verdict. Once bound,
+/// the supervisor polls `is_alive()` until disconnect, then backs off and
+/// creates a fresh client for the next attempt.
+pub(crate) async fn run_bind_loop(state: Arc<State>, cfg: BindConfig) {
     let bind_type = match cfg.bind_type.as_str() {
         "transmitter" => BIND_TYPE::TX,
         "receiver" => BIND_TYPE::RX,
@@ -334,12 +396,16 @@ async fn run_bind_loop(state: Arc<State>, cfg: BindConfig) {
     // Shared with the listener: the supervisor clears it before each
     // attempt and `on_connection_failed` raises it.
     let connect_failed = Arc::new(AtomicBool::new(false));
+    // A drain can bind and unbind between two supervisor polls. Remember
+    // that success so it does not wait out the initial-bind deadline.
+    let was_bound = Arc::new(AtomicBool::new(false));
     let listener: Arc<dyn SmppClientListener + Send + Sync> = Arc::new(BindListener {
         state: state.clone(),
         bind_name: cfg.name.clone(),
         max_msg_per_sec: cfg.max_msg_per_sec,
         response_timer: std::time::Duration::from_millis(cfg.response_timer_ms),
         connect_failed: connect_failed.clone(),
+        was_bound: was_bound.clone(),
     });
 
     // session_init_timer in the smpp34 client is 5s; give the bind a
@@ -356,8 +422,12 @@ async fn run_bind_loop(state: Arc<State>, cfg: BindConfig) {
 
     let mut backoff_ms: u64 = 1_000;
     loop {
+        while state.draining.load(Ordering::SeqCst) {
+            tokio::time::sleep(poll_interval).await;
+        }
         // Fresh attempt: any failure recorded belongs to this one.
         connect_failed.store(false, Ordering::Relaxed);
+        was_bound.store(false, Ordering::SeqCst);
         let mut client = SmppClient::new_with_default_timers(
             cfg.host.clone(),
             cfg.port,
@@ -380,39 +450,26 @@ async fn run_bind_loop(state: Arc<State>, cfg: BindConfig) {
         tracing::info!(target: "siphon_smpp",
             bind=%cfg.name, host=%cfg.host, port=cfg.port,
             "establishing outbound bind");
-        client.start().await;
-
-        // Phase 1: wait for the bind to complete, the connect to fail, or
-        // the deadline to run out. Watching `connect_failed` matters
-        // because a refused connect starts no session at all, so
-        // `is_alive()` would stay false for the whole deadline and every
-        // reconnect attempt against a peer that is simply down would cost
-        // the full 15s before backing off.
-        let bind_started = Instant::now();
-        while awaiting_bind(
-            client.is_alive(),
-            connect_failed.load(Ordering::Relaxed),
-            bind_started.elapsed(),
-            bind_deadline,
-        ) {
-            tokio::time::sleep(poll_interval).await;
-        }
+        let attempt =
+            bind_attempt(client.start(), &was_bound, &connect_failed, bind_deadline).await;
 
         // Phase 2: if bound, hold the session until is_alive() flips false.
-        let bound_at = if client.is_alive() {
+        let bound_at = if attempt.is_err()
+            || (!was_bound.load(Ordering::SeqCst) && !connect_failed.load(Ordering::Relaxed))
+        {
+            tracing::warn!(target: "siphon_smpp",
+                bind=%cfg.name, host=%cfg.host, port=cfg.port,
+                "bind did not complete within {:?}", bind_deadline);
+            None
+        } else if client.is_alive() || was_bound.load(Ordering::SeqCst) {
             let now = Instant::now();
             while client.is_alive() {
                 tokio::time::sleep(poll_interval).await;
             }
             Some(now)
-        } else if connect_failed.load(Ordering::Relaxed) {
-            // on_connection_failed already logged the cause at error level;
-            // don't restate it as a timeout it never was.
-            None
         } else {
-            tracing::warn!(target: "siphon_smpp",
-                bind=%cfg.name, host=%cfg.host, port=cfg.port,
-                "bind did not complete within {:?}", bind_deadline);
+            // on_connection_failed already logged the cause; do not restate
+            // a refused connection as a bind timeout.
             None
         };
 
@@ -431,8 +488,10 @@ async fn run_bind_loop(state: Arc<State>, cfg: BindConfig) {
         }
         tracing::warn!(target: "siphon_smpp",
             bind=%cfg.name, "bind down, reconnecting in {}ms", backoff_ms);
-        // Drop `client` here so its Drop->stop() aborts any leftover
-        // spawned tasks before we sleep + create a fresh SmppClient.
+        // Drop only calls stop while smpp34 considers the client alive.
+        // Explicitly stop an unfinished handshake too, then release the
+        // attempt before backoff so the next one uses a fresh socket.
+        client.stop().await;
         drop(client);
         tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
         backoff_ms = (backoff_ms * 2).min(60_000);
@@ -485,12 +544,19 @@ impl SmppServerListener for State {
         conn: &SmppConnectionInformation,
         _session: &String,
     ) -> bind_transceiver_resp {
+        if self.reject_draining_bind(&request, conn) {
+            return request.reject(SmppError::ESME_RBINDFAIL);
+        }
         let bind = Bind {
             system_id: request.system_id.clone(),
             password: request.password.clone(),
             client_addr: conn.client_address.to_string(),
         };
         let outcome = dispatch::bind(&self.handlers, bind).await;
+        // Authorization may have awaited Python while drain started.
+        if self.reject_draining_bind(&request, conn) {
+            return request.reject(SmppError::ESME_RBINDFAIL);
+        }
 
         if !outcome.accept {
             tracing::info!(target: "siphon_smpp",
@@ -742,11 +808,20 @@ impl SmppServerListener for State {
         // outbound throttle). `None` when unlimited.
         let throttle =
             (self.inbound_max_mps > 0).then(|| Arc::new(RateLimiter::new(self.inbound_max_mps)));
-        self.esmes.lock().await.push(EsmeSession {
-            esme: Arc::new(esme),
-            throttle,
-            response_timer: self.inbound_response_timer,
-        });
+        {
+            let mut esmes = self.esmes.lock().await;
+            let esme = Arc::new(esme);
+            self.bound_esmes.fetch_add(1, Ordering::SeqCst);
+            esmes.push(EsmeSession {
+                esme: esme.clone(),
+                throttle,
+                response_timer: self.inbound_response_timer,
+            });
+            // A handshake already in flight can finish after the drain snapshot.
+            if self.draining.load(Ordering::SeqCst) {
+                self.unbind_esme(esme);
+            }
+        }
         dispatch::session(&self.handlers, "bound", session).await;
     }
 
@@ -757,7 +832,14 @@ impl SmppServerListener for State {
                 .iter()
                 .find(|e| e.esme.session_id == *session_id)
                 .map(|e| (e.esme.system_id.clone(), e.esme.client_address.to_string()));
+            let before = esmes.len();
             esmes.retain(|e| e.esme.session_id != *session_id);
+            self.bound_esmes
+                .fetch_sub(before - esmes.len(), Ordering::SeqCst);
+            self.unbinding
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(session_id);
             found
         };
         let (system_id, client_addr) = removed.unwrap_or_default();
@@ -858,6 +940,7 @@ struct BindListener {
     /// connect backs off immediately instead of sitting out the whole
     /// bind deadline waiting for an `is_alive()` that can never flip.
     connect_failed: Arc<AtomicBool>,
+    was_bound: Arc<AtomicBool>,
 }
 
 #[async_trait]
@@ -979,6 +1062,7 @@ impl SmppClientListener for BindListener {
     }
 
     async fn on_smsc_bound(&self, smsc: SMSC, session_id: &String) {
+        self.was_bound.store(true, Ordering::SeqCst);
         tracing::info!(target: "siphon_smpp",
             bind=%self.bind_name, system_id=%smsc.system_id,
             "outbound bind up");
@@ -990,12 +1074,20 @@ impl SmppClientListener for BindListener {
             system_id: self.bind_name.clone(),
             client_addr: smsc.server_address.to_string(),
         };
-        self.state.binds.lock().await.push(BindSession {
-            name: self.bind_name.clone(),
-            smsc: Arc::new(smsc),
-            throttle,
-            response_timer: self.response_timer,
-        });
+        {
+            let mut binds = self.state.binds.lock().await;
+            let smsc = Arc::new(smsc);
+            self.state.bound_binds.fetch_add(1, Ordering::SeqCst);
+            binds.push(BindSession {
+                name: self.bind_name.clone(),
+                smsc: smsc.clone(),
+                throttle,
+                response_timer: self.response_timer,
+            });
+            if self.state.draining.load(Ordering::SeqCst) {
+                self.state.unbind_smsc(self.bind_name.clone(), smsc);
+            }
+        }
         dispatch::session(&self.state.handlers, "bound", session).await;
     }
 
@@ -1004,6 +1096,14 @@ impl SmppClientListener for BindListener {
             let mut binding = self.state.binds.lock().await;
             let before = binding.len();
             binding.retain(|t| t.smsc.session_id != *session_id);
+            self.state
+                .bound_binds
+                .fetch_sub(before - binding.len(), Ordering::SeqCst);
+            self.state
+                .unbinding
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(session_id);
             before > binding.len()
         };
         if removed {
@@ -1114,9 +1214,126 @@ async fn dispatch_pdu_opt(
     Some(result)
 }
 
+// Lifecycle operations also accept isolated State instances in wire tests.
+impl State {
+    pub(crate) fn ready(&self) -> Result<(), String> {
+        match self.listen_failure.get() {
+            Some(error) => Err(format!("smpp server could not listen: {error}")),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn outstanding(&self) -> usize {
+        self.bound_binds.load(Ordering::SeqCst) + self.bound_esmes.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_draining(self: &Arc<Self>, draining: bool) {
+        if !self.draining.swap(draining, Ordering::SeqCst) && draining {
+            let state = self.clone();
+            self.handle.spawn(async move {
+                let binds = state.binds.lock().await;
+                let esmes = state.esmes.lock().await;
+                tracing::info!(target: "siphon_smpp",
+                    "draining: unbinding {} binds and {} sessions", binds.len(), esmes.len());
+                for bind in binds.iter() {
+                    state.unbind_smsc(bind.name.clone(), bind.smsc.clone());
+                }
+                for session in esmes.iter() {
+                    state.unbind_esme(session.esme.clone());
+                }
+            });
+        }
+    }
+
+    fn claim_unbind(&self, session_id: &str) -> bool {
+        self.unbinding
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session_id.to_owned())
+    }
+
+    fn unbind_smsc(&self, name: String, smsc: Arc<SMSC>) {
+        if self.claim_unbind(&smsc.session_id) {
+            self.handle.spawn(async move {
+                if let Err(error) = smsc.send_unbind().await {
+                    tracing::warn!(target: "siphon_smpp", bind=%name, error=?error,
+                        "draining: unbind failed");
+                }
+            });
+        }
+    }
+
+    fn unbind_esme(&self, esme: Arc<ESME>) {
+        if self.claim_unbind(&esme.session_id) {
+            self.handle.spawn(async move {
+                if let Err(error) = esme.send_unbind().await {
+                    tracing::warn!(target: "siphon_smpp", session=%esme.session_id, error=?error,
+                        "draining: unbind failed");
+                }
+            });
+        }
+    }
+
+    fn reject_draining_bind(
+        &self,
+        request: &bind_transceiver,
+        conn: &SmppConnectionInformation,
+    ) -> bool {
+        if !self.draining.load(Ordering::SeqCst) {
+            return false;
+        }
+        tracing::info!(target: "siphon_smpp", from=%conn.client_address,
+            system_id=%request.system_id, "draining: bind_transceiver rejected");
+        metrics::record_bind_request(metrics::REJECTED);
+        true
+    }
+
+    /// Called immediately before the host exits after its drain deadline.
+    /// Only report what remains: process exit closes every socket, including
+    /// smpp34's detached I/O tasks. This does not abort tasks or close sockets.
+    pub(crate) fn force(&self) {
+        tracing::warn!(target: "siphon_smpp",
+            "drain deadline passed with {} binds and {} sessions still bound; the process exit closes them",
+            self.bound_binds.load(Ordering::SeqCst),
+            self.bound_esmes.load(Ordering::SeqCst));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bind_attempt_deadline_includes_a_start_that_never_returns() {
+        let was_bound = AtomicBool::new(false);
+        let failed = AtomicBool::new(false);
+        let result = tokio::time::timeout(
+            Duration::from_millis(250),
+            bind_attempt(
+                std::future::pending(),
+                &was_bound,
+                &failed,
+                Duration::from_millis(20),
+            ),
+        )
+        .await
+        .expect("the attempt deadline must also cancel a pending start");
+        assert!(result.is_err(), "startup must time out");
+    }
+
+    #[test]
+    fn lifecycle_before_spawn_remembers_drain() {
+        assert!(STATE.get().is_none());
+        let participant = crate::lifecycle();
+        assert_eq!(participant.ready(), Ok(()));
+        assert_eq!(participant.outstanding(), 0);
+        participant.set_draining(true);
+        participant.set_draining(true);
+        assert!(*DRAINING.lock().unwrap());
+        participant.set_draining(false);
+        assert!(!*DRAINING.lock().unwrap());
+        participant.force();
+    }
 
     fn a_data_sm() -> data_sm {
         data_sm::new(

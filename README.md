@@ -84,6 +84,30 @@ reject). Inbound picks its over-rate behaviour with `server.throttle_action`:
 or `reject` (answer immediately with `ESME_RTHROTTLED`, the SMPP-native
 back-off signal).
 
+### Host lifecycle registration
+
+Register the SMPP lifecycle participant alongside the addon's namespace and task
+hooks when building the host:
+
+```rust,ignore
+SiphonServer::builder()
+    .register_lifecycle(siphon_smpp::lifecycle())
+    // ...the host's other registrations and configuration...
+```
+
+On SIGTERM or `POST /admin/drain`, SMPP sends `unbind` concurrently to outbound
+binds and bound inbound ESMEs. Outbound supervisors pause new bind attempts, and
+new inbound transceiver binds receive `ESME_RBINDFAIL`. The host waits for bound
+sessions to leave; `DELETE /admin/drain` resumes outbound bind attempts. Readiness
+reports a server listen failure. Registering before the SMPP task starts is safe:
+a drain requested during startup is remembered. If the drain deadline expires,
+`force()` only logs the remaining outbound binds and inbound sessions; the host
+then exits, closing every socket.
+
+Each outbound attempt has a 15-second deadline covering TCP/TLS startup and the
+SMPP bind response. An expired attempt drops its client and retries with a fresh
+socket after the supervisor's backoff.
+
 ---
 
 ## Building an SMSC
