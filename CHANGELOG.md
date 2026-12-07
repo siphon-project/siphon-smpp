@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [2.1.0] — 2026-12-07
+
+### Added
+
+- `siphon_smpp::lifecycle()` registers SMPP with the host's readiness, operator
+  drain and SIGTERM shutdown hooks. Drain sends `unbind` to outbound binds and
+  bound inbound ESMEs, pauses outbound reconnects and rejects new inbound binds
+  with `ESME_RBINDFAIL`. Leaving drain resumes outbound binds; readiness reports
+  server listen failures. At the drain deadline, `force()` logs remaining binds
+  and sessions; process exit closes their sockets.
+
+### Fixed
+
+- Bound the whole outbound bind attempt, including TCP/TLS connection startup,
+  by the existing 15-second deadline. Expired attempts drop the client and retry
+  with a fresh socket after backoff instead of waiting for the OS connect timeout.
+
+### Changed
+
+- Pin `siphon-sip` to `4bf4da20f4f5a618b4ca1fa3b2a26f8abcca44b9`, with its
+  required transitive lockfile updates, for the host lifecycle hooks.
+- Require `smpp34` 1.5.3: before it, the server never took the `unbind_resp` to
+  its own unbind, so an inbound ESME session stayed bound through a drain.
+
 ## [2.0.2] — 2026-10-25
 
 ### Changed

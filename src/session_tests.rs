@@ -958,6 +958,11 @@ async def drive(pdu, session):
         response_timer: LONG_TIMER,
     };
     let state = Arc::new(crate::runtime::State {
+        draining: std::sync::atomic::AtomicBool::new(false),
+        handle: crate::test_support::runtime().handle().clone(),
+        bound_binds: std::sync::atomic::AtomicUsize::new(2),
+        bound_esmes: std::sync::atomic::AtomicUsize::new(1),
+        unbinding: StdMutex::default(),
         binds: Mutex::new(vec![
             renamed("accepting", &accepting),
             renamed("nacking", &nacking),
@@ -1030,4 +1035,271 @@ async def drive(pdu, session):
     );
     assert_eq!(touched, 0, "a send touched Python on a tokio worker");
     drop((accepting, nacking, esme));
+}
+
+mod lifecycle {
+    use super::*;
+    use crate::runtime::State;
+    use std::sync::{atomic::AtomicBool, OnceLock};
+
+    fn state() -> Arc<State> {
+        Arc::new(State {
+            draining: AtomicBool::new(false),
+            handle: tokio::runtime::Handle::current(),
+            bound_binds: std::sync::atomic::AtomicUsize::new(0),
+            bound_esmes: std::sync::atomic::AtomicUsize::new(0),
+            unbinding: StdMutex::default(),
+            binds: Mutex::new(Vec::new()),
+            esmes: Mutex::new(Vec::new()),
+            inbound_max_mps: 0,
+            inbound_throttle_action: crate::config::ThrottleAction::Pace,
+            inbound_response_timer: LONG_TIMER,
+            listen_failure: OnceLock::new(),
+            handlers: crate::dispatch::tests::handlers_from(
+                "@smpp.on_bind\ndef authorize(bind):\n    return bind.accept()\n",
+            ),
+        })
+    }
+
+    async fn count(state: &State, n: usize) {
+        wait_for(|| async { (state.outstanding() == n).then_some(()) }).await;
+    }
+
+    async fn next(stream: &mut TcpStream) -> (u32, u32) {
+        tokio::time::timeout(PROMPT, read_pdu(stream))
+            .await
+            .expect("PDU deadline")
+            .expect("PDU before EOF")
+    }
+
+    async fn outbound_state() -> (Arc<State>, TcpListener, TcpStream) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let state = state();
+        let cfg = crate::config::BindConfig {
+            name: "upstream".into(),
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            system_id: "esme".into(),
+            password: "secret".into(),
+            system_type: String::new(),
+            bind_type: "transceiver".into(),
+            max_msg_per_sec: 0,
+            enquire_link_timer_ms: 600_000,
+            response_timer_ms: 20_000,
+            tls: None,
+        };
+        tokio::spawn(crate::runtime::run_bind_loop(state.clone(), cfg));
+        let (mut stream, _) = tokio::time::timeout(PROMPT, listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let (id, seq) = next(&mut stream).await;
+        assert_eq!(id, BIND_TRANSCEIVER);
+        stream
+            .write_all(&pdu(BIND_TRANSCEIVER_RESP, 0, seq, b"peer\0"))
+            .await
+            .unwrap();
+        count(&state, 1).await;
+        (state, listener, stream)
+    }
+
+    async fn inbound_state() -> (Arc<State>, TcpStream, SmppServer) {
+        for _ in 0..20 {
+            let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let port = probe.local_addr().unwrap().port();
+            drop(probe);
+            let state = state();
+            let mut server = SmppServer::new_with_default_timers(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                port,
+                state.clone(),
+                5_000,
+                600_000,
+                600_000,
+                20_000,
+                1_500,
+            );
+            server.start().await;
+            if state.listen_failure.get().is_some() {
+                continue;
+            }
+            let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                .await
+                .unwrap();
+            return (state, stream, server);
+        }
+        panic!("no free server port")
+    }
+
+    async fn bind(stream: &mut TcpStream) -> u32 {
+        stream
+            .write_all(&pdu(BIND_TRANSCEIVER, 0, 1, b"esme\0secret\0\0\x34\0\0\0"))
+            .await
+            .unwrap();
+        let mut header = [0; 16];
+        tokio::time::timeout(PROMPT, stream.read_exact(&mut header))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            u32::from_be_bytes(header[4..8].try_into().unwrap()),
+            BIND_TRANSCEIVER_RESP
+        );
+        let length = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+        let mut body = vec![0; length - 16];
+        stream.read_exact(&mut body).await.unwrap();
+        u32::from_be_bytes(header[8..12].try_into().unwrap())
+    }
+
+    async fn answer_unbind(state: &Arc<State>, stream: &mut TcpStream) {
+        let (id, seq) = next(stream).await;
+        assert_eq!(id, UNBIND);
+        assert_eq!(state.outstanding(), 1, "still bound until the response");
+        stream
+            .write_all(&pdu(UNBIND_RESP, 0, seq, &[]))
+            .await
+            .unwrap();
+        count(state, 0).await;
+    }
+
+    #[tokio::test]
+    async fn unanswered_bind_retries_with_a_fresh_socket_within_deadline_and_backoff() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let state = state();
+        let cfg = crate::config::BindConfig {
+            name: "silent".into(),
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            system_id: "esme".into(),
+            password: "secret".into(),
+            system_type: String::new(),
+            bind_type: "transceiver".into(),
+            max_msg_per_sec: 0,
+            enquire_link_timer_ms: 600_000,
+            response_timer_ms: 20_000,
+            tls: None,
+        };
+        let supervisor = tokio::spawn(crate::runtime::run_bind_loop(state, cfg));
+        let (mut first, first_addr) = tokio::time::timeout(PROMPT, listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next(&mut first).await.0, BIND_TRANSCEIVER);
+        // Never answer the bind. Allow 15s for the entire attempt, 1s
+        // backoff and 2s scheduling tolerance; retain the old peer socket.
+        let (mut second, second_addr) =
+            tokio::time::timeout(Duration::from_secs(18), listener.accept())
+                .await
+                .expect("retry within deadline plus backoff")
+                .unwrap();
+        assert_ne!(first_addr, second_addr, "retry must use a fresh connection");
+        assert_eq!(next(&mut second).await.0, BIND_TRANSCEIVER);
+        supervisor.abort();
+    }
+
+    #[tokio::test]
+    async fn outbound_unbind_suppresses_reconnect_until_undrained() {
+        let (state, listener, mut stream) = outbound_state().await;
+        state.set_draining(true);
+        answer_unbind(&state, &mut stream).await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), listener.accept())
+                .await
+                .is_err()
+        );
+        state.set_draining(false);
+        let (mut again, _) = tokio::time::timeout(PROMPT, listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next(&mut again).await.0, BIND_TRANSCEIVER);
+    }
+
+    #[tokio::test]
+    async fn inbound_unbind_removes_the_session() {
+        let (state, mut stream, _server) = inbound_state().await;
+        assert_eq!(bind(&mut stream).await, 0);
+        count(&state, 1).await;
+        state.set_draining(true);
+        answer_unbind(&state, &mut stream).await;
+    }
+
+    #[tokio::test]
+    async fn bind_policy_accepts_then_refuses_during_drain_and_resumes() {
+        let state = state();
+        let bytes = pdu(BIND_TRANSCEIVER, 0, 1, b"esme\0secret\0\0\x34\0\0\0");
+        let request =
+            bind_transceiver::decode(smpp34::CommandHeader::decode(&bytes).unwrap(), &bytes)
+                .unwrap();
+        let conn = SmppConnectionInformation {
+            server_address: "127.0.0.1:2775".parse().unwrap(),
+            client_address: "127.0.0.1:12345".parse().unwrap(),
+        };
+        for (draining, expected) in [(false, 0), (true, 0xD), (false, 0)] {
+            state.set_draining(draining);
+            let response = state
+                .on_bind_transceiver(request.clone(), &conn, &"test".into())
+                .await
+                .encode();
+            assert_eq!(
+                u32::from_be_bytes(response[8..12].try_into().unwrap()),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn inbound_bind_is_refused_while_draining() {
+        let (state, mut stream, _server) = inbound_state().await;
+        state.set_draining(true);
+        assert_eq!(bind(&mut stream).await, 0x0000_000D);
+        assert_eq!(state.outstanding(), 0);
+    }
+
+    #[tokio::test]
+    async fn repeated_drain_sends_one_unbind() {
+        let (state, _listener, mut stream) = outbound_state().await;
+        state.set_draining(true);
+        assert_eq!(next(&mut stream).await.0, UNBIND);
+        state.set_draining(true);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), read_pdu(&mut stream))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_inbound_drain_sends_one_unbind() {
+        let (state, mut stream, _server) = inbound_state().await;
+        assert_eq!(bind(&mut stream).await, 0);
+        count(&state, 1).await;
+        state.set_draining(true);
+        assert_eq!(next(&mut stream).await.0, UNBIND);
+        state.set_draining(true);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), read_pdu(&mut stream))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn readiness_reports_listen_failure() {
+        let state = state();
+        assert_eq!(state.ready(), Ok(()));
+        state.on_listen_failed("address in use").await;
+        assert_eq!(
+            state.ready(),
+            Err("smpp server could not listen: address in use".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn outstanding_never_reports_zero_when_registries_are_locked() {
+        let (state, _listener, _stream) = outbound_state().await;
+        let _binds = state.binds.lock().await;
+        let _esmes = state.esmes.lock().await;
+        assert_eq!(state.outstanding(), 1);
+    }
 }

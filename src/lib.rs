@@ -84,3 +84,9 @@ pub enum InstallError {
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
 }
+
+/// Register SMPP readiness, operator drain and graceful shutdown with the host.
+/// Safe to register before the addon's runtime task starts.
+pub fn lifecycle() -> std::sync::Arc<dyn siphon::LifecycleParticipant> {
+    std::sync::Arc::new(runtime::Lifecycle)
+}
